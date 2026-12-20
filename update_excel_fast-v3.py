@@ -882,4 +882,7 @@ def build_dm_insights(az: dict, fk: dict):
     if az_rev > fk_rev * 1.5 and az_rev >= 200:
         az_wins.append(f"Stronger social proof ({az_rev:,} vs {fk_rev:,} reviews)")
         root_causes.append("Social Proof Gap")
+        if __name__ == "__main__":
+    asyncio.run(run())
+
         
