@@ -39,6 +39,10 @@ DEBUG_OFFERS = False         # Set True to save raw drawer text to debug_az_offe
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 
 
+# ---------------------------------------------------------------------------
+# Utility & Parsing Helpers
+# ---------------------------------------------------------------------------
+
 def clean_price(value):
     if value is None:
         return None
@@ -231,6 +235,10 @@ def detect_bank_name(text: str) -> str:
             return b
     return "Other/Select Bank"
 
+
+# ---------------------------------------------------------------------------
+# Scraping Layer
+# ---------------------------------------------------------------------------
 
 async def extract_json_ld_product(page):
     info = {"price": None, "rating": None, "reviews": None, "brand": ""}
@@ -796,6 +804,10 @@ async def scrape_flipkart(context, url: str):
     return empty
 
 
+# ---------------------------------------------------------------------------
+# Decision Engine
+# ---------------------------------------------------------------------------
+
 def compute_customer_choice_score(
     eff_price, other_eff_price, del_days, other_del_days,
     rating, reviews, has_non_emi_bank, has_ncemi, videos=0, variants=0, badges_cnt=0
@@ -882,7 +894,561 @@ def build_dm_insights(az: dict, fk: dict):
     if az_rev > fk_rev * 1.5 and az_rev >= 200:
         az_wins.append(f"Stronger social proof ({az_rev:,} vs {fk_rev:,} reviews)")
         root_causes.append("Social Proof Gap")
-        if __name__ == "__main__":
-    asyncio.run(run())
+        actions.append("Run Early Reviewer / Post-delivery review nudge on FK")
+    elif fk_rev > az_rev * 1.5 and fk_rev >= 200:
+        fk_wins.append(f"Stronger social proof ({fk_rev:,} vs {az_rev:,} reviews)")
 
-        
+    if az["videos"] >= 2:
+        az_wins.append(f"Richer media ({az['videos']} videos)")
+        if "Catalog Gap" not in root_causes:
+            root_causes.append("Catalog Gap")
+        actions.append("Request brand demo/assembly videos for FK PDP")
+    if az["variants"] >= 2:
+        az_wins.append(f"Multi-variant display ({az['variants']} swatches)")
+        if "Catalog Gap" not in root_causes:
+            root_causes.append("Catalog Gap")
+        actions.append("Group color/style variants under single FK parent listing")
+
+    fk_score = compute_customer_choice_score(
+        fk_eff, az_eff, fk_days, az_days, fk["rating"], fk["reviews"],
+        fk["best_bank_disc"] > 0, fk["ncemi"] not in ("", "No"),
+        videos=0, variants=0, badges_cnt=len(fk["trust_badges"]),
+    )
+    az_score = compute_customer_choice_score(
+        az_eff, fk_eff, az_days, fk_days, az["rating"], az["reviews"],
+        az["best_bank_disc"] > 0, az["ncemi"] not in ("", "No"),
+        videos=az["videos"], variants=az["variants"], badges_cnt=len(az["trust_badges"]),
+    )
+
+    if not root_causes:
+        root_causes.append("Healthy / Defend")
+    if not actions:
+        actions.append("Defend bank/NCEMI edge & monitor delivery SLA")
+
+    price_verdict = (
+        "FK Wins" if (fk_eff and az_eff and fk_eff < az_eff)
+        else ("AZ Wins" if (fk_eff and az_eff and az_eff < fk_eff) else "Tie / Check")
+    )
+    cx_verdict = "FK Preferred" if fk_score - az_score >= 3 else ("AZ Preferred" if az_score - fk_score >= 3 else "Neck & Neck")
+
+    if az_eff and fk_eff and (fk_eff - az_eff) > 200:
+        urgency = "P0 - Urgent"
+    elif (az_eff and fk_eff and fk_eff > az_eff) or (del_delta is not None and del_delta >= 2):
+        urgency = "P1 - High"
+    elif "Catalog Gap" in root_causes or "Social Proof Gap" in root_causes:
+        urgency = "P2 - Optimize"
+    else:
+        urgency = "P3 - Monitor"
+
+    return {
+        "az_eff": az_eff, "fk_eff": fk_eff, "price_gap": price_gap,
+        "az_days": az_days, "fk_days": fk_days, "del_delta": del_delta,
+        "fk_score": fk_score, "az_score": az_score,
+        "price_verdict": price_verdict, "cx_verdict": cx_verdict,
+        "root_cause": ", ".join(root_causes), "urgency": urgency,
+        "az_edge": " | ".join(az_wins) or "-", "fk_edge": " | ".join(fk_wins) or "-",
+        "action": " | ".join(actions),
+    }
+
+
+def optional_gemini_executive_note(summary_payload: dict) -> str:
+    if not GEMINI_API_KEY:
+        return (
+            "Rule-Based Executive Engine Active. "
+            "(Set GEMINI_API_KEY environment variable to enable LLM-written category briefs & Prime coupon parsing.)"
+        )
+    try:
+        import urllib.request
+        prompt = (
+            "You are a Senior Flipkart Category Development Manager. "
+            "Write a crisp 3-bullet executive action brief (under 90 words) based on this competitive audit JSON:\n"
+            + json.dumps(summary_payload, indent=2)
+        )
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={GEMINI_API_KEY}"
+        req_body = json.dumps({"contents": [{"parts": [{"text": prompt}]}]}).encode("utf-8")
+        req = urllib.request.Request(url, data=req_body, headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            out = json.loads(resp.read().decode("utf-8"))
+            return out["candidates"][0]["content"]["parts"][0]["text"].strip()
+    except Exception as e:
+        return f"Gemini brief skipped ({str(e)[:60]}). Rule-based insights below are complete."
+
+
+# ---------------------------------------------------------------------------
+# Excel Formatting Helpers
+# ---------------------------------------------------------------------------
+
+THIN_BORDER = Border(
+    left=Side(style="thin", color="D9D9D9"), right=Side(style="thin", color="D9D9D9"),
+    top=Side(style="thin", color="D9D9D9"), bottom=Side(style="thin", color="D9D9D9"),
+)
+GREEN_FILL = PatternFill("solid", fgColor="E2EFDA")
+RED_FILL = PatternFill("solid", fgColor="FCE4D6")
+AMBER_FILL = PatternFill("solid", fgColor="FFF2CC")
+
+
+def style_header_row(ws, row_idx, hex_color):
+    fill = PatternFill("solid", fgColor=hex_color)
+    font = Font(bold=True, color="FFFFFF", size=10)
+    for cell in ws[row_idx]:
+        if cell.value is not None:
+            cell.fill = fill
+            cell.font = font
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+            cell.border = THIN_BORDER
+    ws.row_dimensions[row_idx].height = 28
+
+
+def auto_fit_columns(ws, min_width=12, max_width=46):
+    for col_idx in range(1, ws.max_column + 1):
+        max_len = 0
+        col_letter = get_column_letter(col_idx)
+        for row_idx in range(1, min(ws.max_row + 1, 200)):
+            v = ws.cell(row_idx, col_idx).value
+            if v is not None:
+                max_len = max(max_len, len(str(v)))
+        ws.column_dimensions[col_letter].width = max(min_width, min(max_width, max_len + 3))
+
+
+# ---------------------------------------------------------------------------
+# Input Bootstrap, Google Sheets & Email Reporting Helpers
+# ---------------------------------------------------------------------------
+
+def ensure_input_workbook(excel_path: str, sheet_url: str, csv_path: str = INPUT_CSV):
+    """Build or refresh prices.xlsx from Google Sheet (if GCP_SA_KEY is set) or fallback input_urls.csv."""
+    sa_json = os.environ.get("GCP_SA_KEY", "").strip()
+    if sa_json:
+        try:
+            creds_info = json.loads(sa_json)
+            scopes = ["https://www.googleapis.com/auth/spreadsheets"]
+            creds = Credentials.from_service_account_info(creds_info, scopes=scopes)
+            gc = gspread.authorize(creds)
+            sh = gc.open_by_url(sheet_url)
+            ws_gs = sh.worksheet("Input")
+            values = ws_gs.get_all_values()
+            if values and len(values) >= 2:
+                wb = openpyxl.Workbook()
+                ws = wb.active
+                ws.title = SHEET_NAME
+                for r_idx, row in enumerate(values, 1):
+                    for c_idx, val in enumerate(row, 1):
+                        ws.cell(row=r_idx, column=c_idx, value=val)
+                wb.save(excel_path)
+                print(f"Downloaded {len(values) - 1} URLs from Google Sheet 'Input' tab -> '{excel_path}'.")
+                return
+        except Exception as e:
+            print(f"Warning: Could not pull Input tab from Google Sheet ({e}); falling back to local file.")
+
+    if os.path.exists(excel_path):
+        return
+
+    if os.path.exists(csv_path):
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = SHEET_NAME
+        with open(csv_path, "r", encoding="utf-8-sig", newline="") as f:
+            reader = csv.reader(f)
+            rows = list(reader)
+        for r_idx, row in enumerate(rows, 1):
+            for c_idx, val in enumerate(row, 1):
+                ws.cell(row=r_idx, column=c_idx, value=val)
+        wb.save(excel_path)
+        print(f"Created '{excel_path}' from '{csv_path}' ({max(len(rows) - 1, 0)} rows).")
+        return
+
+    raise FileNotFoundError(
+        f"Neither '{excel_path}' nor '{csv_path}' found, and GCP_SA_KEY is not configured."
+    )
+
+
+def upload_workbook_to_gsheet(excel_path: str, sheet_url: str):
+    sa_json = os.environ.get("GCP_SA_KEY", "").strip()
+    if not sa_json:
+        print("GCP_SA_KEY not set; skipping Google Sheet upload.")
+        return
+
+    try:
+        creds_info = json.loads(sa_json)
+        scopes = ["https://www.googleapis.com/auth/spreadsheets"]
+        creds = Credentials.from_service_account_info(creds_info, scopes=scopes)
+        gc = gspread.authorize(creds)
+        sh = gc.open_by_url(sheet_url)
+
+        wb = openpyxl.load_workbook(excel_path, data_only=True)
+        for tab_name in wb.sheetnames:
+            ws_xl = wb[tab_name]
+            rows = [["" if v is None else str(v) for v in row] for row in ws_xl.iter_rows(values_only=True)]
+            if not rows:
+                continue
+            try:
+                ws_gs = sh.worksheet(tab_name)
+                ws_gs.clear()
+            except gspread.WorksheetNotFound:
+                ws_gs = sh.add_worksheet(
+                    title=tab_name,
+                    rows=max(len(rows) + 10, 50),
+                    cols=max(len(rows[0]) + 2, 10),
+                )
+            ws_gs.update(range_name="A1", values=rows)
+
+        print("Google Sheet updated successfully.")
+    except Exception as e:
+        print(f"Warning: Google Sheet upload failed: {e}")
+
+
+def send_html_email_report(excel_path, total_skus, fk_wins, az_wins, p0_count, root_causes, sheet_url, exec_note):
+    sender = os.environ.get("EMAIL_USER", "").strip()
+    password = os.environ.get("EMAIL_PASS", "").strip()
+    receiver = os.environ.get("EMAIL_TO", "").strip()
+    if not (sender and password and receiver):
+        print("Email secrets (EMAIL_USER / EMAIL_PASS / EMAIL_TO) missing; skipping email.")
+        return
+
+    win_rate = round(100 * fk_wins / total_skus, 1) if total_skus else 0
+    rc_rows = "".join(
+        f"<tr><td style='padding:6px 12px;border:1px solid #ddd;'>{k}</td>"
+        f"<td style='padding:6px 12px;border:1px solid #ddd;text-align:center;'><b>{v}</b></td></tr>"
+        for k, v in sorted(root_causes.items(), key=lambda x: -x[1])
+    )
+
+    html = f"""
+    <html>
+      <body style="font-family:Arial,sans-serif;color:#222;line-height:1.4;">
+        <h2 style="color:#172B4D;margin-bottom:4px;">Flipkart vs Amazon.in — Daily Price Audit</h2>
+        <p style="color:#666;margin-top:0;">Run: {datetime.now().strftime('%d %b %Y, %I:%M %p')} | Pincode: {PINCODE}</p>
+
+        <table style="border-collapse:collapse;margin:16px 0;">
+          <tr>
+            <td style="padding:10px 18px;background:#F4F6F8;border:1px solid #ddd;text-align:center;">
+              <div style="font-size:12px;color:#555;">Total SKUs</div>
+              <div style="font-size:20px;font-weight:bold;">{total_skus}</div>
+            </td>
+            <td style="padding:10px 18px;background:#E2EFDA;border:1px solid #ddd;text-align:center;">
+              <div style="font-size:12px;color:#2E7D32;">FK Wins</div>
+              <div style="font-size:20px;font-weight:bold;color:#2E7D32;">{fk_wins} ({win_rate}%)</div>
+            </td>
+            <td style="padding:10px 18px;background:#FCE4D6;border:1px solid #ddd;text-align:center;">
+              <div style="font-size:12px;color:#C62828;">AZ Wins</div>
+              <div style="font-size:20px;font-weight:bold;color:#C62828;">{az_wins}</div>
+            </td>
+            <td style="padding:10px 18px;background:#FFF2CC;border:1px solid #ddd;text-align:center;">
+              <div style="font-size:12px;color:#8D6E00;">P0 Urgent</div>
+              <div style="font-size:20px;font-weight:bold;color:#8D6E00;">{p0_count}</div>
+            </td>
+          </tr>
+        </table>
+
+        <h4 style="margin-bottom:6px;">Root Cause Breakdown</h4>
+        <table style="border-collapse:collapse;min-width:300px;margin-bottom:16px;">
+          <tr style="background:#2874F0;color:#fff;">
+            <th style="padding:6px 12px;border:1px solid #ddd;text-align:left;">Root Cause</th>
+            <th style="padding:6px 12px;border:1px solid #ddd;">SKU Count</th>
+          </tr>
+          {rc_rows}
+        </table>
+
+        <p style="background:#F8F9FA;padding:10px;border-left:4px solid #2874F0;">
+          <b>Executive Note:</b><br>{exec_note.replace(chr(10), '<br>')}
+        </p>
+
+        <p style="margin:20px 0;">
+          <a href="{sheet_url}" style="background:#0B8043;color:#fff;padding:10px 16px;text-decoration:none;border-radius:4px;font-weight:bold;">
+            Open Full Report in Google Sheets
+          </a>
+        </p>
+        <p style="font-size:12px;color:#777;">The complete Excel workbook (<code>{os.path.basename(excel_path)}</code>) is attached.</p>
+      </body>
+    </html>
+    """
+
+    msg = EmailMessage()
+    msg["Subject"] = f"FK vs AZ Audit | FK Win Rate: {win_rate}% | {p0_count} P0 Urgent"
+    msg["From"] = sender
+    msg["To"] = receiver
+    msg.set_content(f"FK Wins: {fk_wins}/{total_skus} ({win_rate}%). P0 Urgent: {p0_count}. Full report: {sheet_url}")
+    msg.add_alternative(html, subtype="html")
+
+    with open(excel_path, "rb") as f:
+        msg.add_attachment(
+            f.read(),
+            maintype="application",
+            subtype="vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            filename=os.path.basename(excel_path),
+        )
+
+    recipients = [r.strip() for r in receiver.split(",") if r.strip()]
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465) as smtp:
+        smtp.login(sender, password)
+        smtp.send_message(msg, to_addrs=recipients)
+    print("HTML email report sent successfully.")
+
+
+# ---------------------------------------------------------------------------
+# Orchestrator
+# ---------------------------------------------------------------------------
+
+async def process_row(sem, context, row_idx, az_link, fk_link):
+    async with sem:
+        az_task = scrape_amazon(context, az_link) if az_link else None
+        fk_task = scrape_flipkart(context, fk_link) if fk_link else None
+        az = await az_task if az_task else {
+            "brand": "", "price": None, "coupon": "None", "coupon_val": 0.0, "coupon_type": "None",
+            "delivery": "", "delivery_fastest": "", "delivery_days": None,
+            "bank_offer": "", "best_bank_disc": 0.0, "best_emi_disc": 0.0, "ineligible_offers": 0,
+            "ncemi": "", "rating": "", "reviews": "", "videos": 0, "variants": 0,
+            "trust_badges": [], "bought_past_month": "", "audit_offers": []
+        }
+        fk = await fk_task if fk_task else {
+            "brand": "", "price": None, "delivery": "", "delivery_days": None,
+            "bank_offer": "", "best_bank_disc": 0.0, "ncemi": "", "rating": "",
+            "reviews": "", "trust_badges": [], "audit_offers": [], "wow_deal_price": None
+        }
+        print(
+            f"Row {row_idx} | {fk['brand'] or az['brand']} | "
+            f"AZ: ₹{az['price']} ({az['delivery']}, {az['delivery_days']}d, Coupon: ₹{az['coupon_val']}, Bank: {az['best_bank_disc']}) | "
+            f"FK: ₹{fk['price']} ({fk['delivery']}, {fk['delivery_days']}d, Bank: {fk['best_bank_disc']})"
+        )
+        return row_idx, az, fk
+
+
+async def run():
+    t0 = time.time()
+    ensure_input_workbook(EXCEL_FILE, GOOGLE_SHEET_URL, INPUT_CSV)
+    wb = openpyxl.load_workbook(EXCEL_FILE)
+    ws = wb[SHEET_NAME] if SHEET_NAME in wb.sheetnames else wb.active
+
+    tasks_input = []
+    first_az_url = ""
+    for r in range(2, ws.max_row + 1):
+        az_link = str(ws.cell(row=r, column=1).value or "").strip()
+        fk_link = str(ws.cell(row=r, column=2).value or "").strip()
+        if not az_link and not fk_link:
+            continue
+        if az_link and not first_az_url:
+            first_az_url = az_link
+        tasks_input.append((r, az_link, fk_link))
+
+    if not tasks_input:
+        print("No URLs found in Excel.")
+        return
+
+    async with async_playwright() as p:
+        if os.environ.get("GITHUB_ACTIONS"):
+            browser = await p.chromium.launch(headless=True)
+        else:
+            browser = await p.chromium.launch(headless=HEADLESS, channel=BROWSER_CHANNEL)
+
+        context = await browser.new_context(
+            ignore_https_errors=True,
+            viewport={"width": 1366, "height": 900},
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+            locale="en-IN",
+        )
+        if first_az_url:
+            await warmup_amazon_pincode(context, first_az_url, PINCODE)
+
+        sem = asyncio.Semaphore(CONCURRENCY)
+        results = await asyncio.gather(*[process_row(sem, context, r, az_u, fk_u) for r, az_u, fk_u in tasks_input])
+        await browser.close()
+
+    extra_headers = [
+        (12, "Brand"),
+        (13, "FK Best Bank Disc (₹)"),
+        (14, "FK Effective Price (₹)"),
+        (15, "AZ Coupon Type / Value (₹)"),
+        (16, "AZ Best Non-EMI Bank Disc (₹)"),
+        (17, "AZ Best EMI-Only Disc (₹)"),
+        (18, "AZ Effective Price (₹)"),
+        (19, "Price Gap FK-AZ (₹)"),
+        (20, "AZ Ineligible Offers Skipped"),
+        (21, "FK Del Days"),
+        (22, "AZ Del Days"),
+        (23, "FK Choice Score (0-100)"),
+        (24, "AZ Choice Score (0-100)"),
+        (25, "AI Price Verdict"),
+        (26, "Customer Choice Verdict"),
+        (27, "Urgency / Root Cause"),
+    ]
+    for col, title in extra_headers:
+        ws.cell(row=1, column=col, value=title)
+    style_header_row(ws, 1, "2874F0")
+
+    for tab in (EXEC_SHEET, INSIGHTS_SHEET, BRAND_SHEET, AUDIT_SHEET):
+        if tab in wb.sheetnames:
+            del wb[tab]
+
+    ins_ws = wb.create_sheet(INSIGHTS_SHEET)
+    ins_ws.append([
+        "Row", "Brand", "Urgency", "Root Cause", "FK Choice Score", "AZ Choice Score",
+        "AZ Delivery Detail", "AZ Rating", "AZ Reviews", "AZ Videos", "AZ Variants",
+        "AZ Badges", "AZ Demand", "FK Rating", "FK Reviews", "FK Badges",
+        "Where AZ Is Better", "Where FK Wins", "Recommended DM Action",
+    ])
+    style_header_row(ins_ws, 1, "1F4E78")
+
+    audit_ws = wb.create_sheet(AUDIT_SHEET)
+    audit_ws.append([
+        "Row", "Brand", "Platform", "FSP (₹)", "Bank", "Offer Type",
+        "Min Cart (₹)", "Effective Disc (₹)", "Eligible?", "Reason", "Raw Offer Text",
+    ])
+    style_header_row(audit_ws, 1, "5B2C6F")
+
+    brand_stats = defaultdict(lambda: {
+        "skus": 0, "fk_wins": 0, "az_wins": 0, "p0": 0,
+        "fk_eff_sum": 0.0, "az_eff_sum": 0.0, "both_cnt": 0,
+        "fk_score_sum": 0.0, "az_score_sum": 0.0,
+    })
+    root_cause_counts = defaultdict(int)
+    p0_count = 0
+    total_fk_wins = 0
+    total_az_wins = 0
+
+    for row_idx, az, fk in sorted(results, key=lambda x: x[0]):
+        brand = (fk["brand"] or az["brand"] or "Unknown").strip()
+        dm = build_dm_insights(az, fk)
+
+        ws.cell(row_idx, 3, az["price"])
+        ws.cell(row_idx, 4, fk["price"])
+        ws.cell(row_idx, 5, az["coupon"])
+        ws.cell(row_idx, 6, fk["delivery"])
+        ws.cell(row_idx, 7, az["delivery"])
+        ws.cell(row_idx, 8, fk["bank_offer"])
+        ws.cell(row_idx, 9, az["bank_offer"])
+        ws.cell(row_idx, 10, fk["ncemi"])
+        ws.cell(row_idx, 11, az["ncemi"])
+        ws.cell(row_idx, 12, brand)
+        ws.cell(row_idx, 13, fk["best_bank_disc"])
+        ws.cell(row_idx, 14, dm["fk_eff"])
+        ws.cell(row_idx, 15, f"{az['coupon_type']} (₹{int(az['coupon_val'])})" if az["coupon_val"] > 0 else "None")
+        ws.cell(row_idx, 16, az["best_bank_disc"])
+        ws.cell(row_idx, 17, az["best_emi_disc"])
+        ws.cell(row_idx, 18, dm["az_eff"])
+        ws.cell(row_idx, 19, dm["price_gap"])
+        ws.cell(row_idx, 20, az["ineligible_offers"])
+        ws.cell(row_idx, 21, dm["fk_days"])
+        ws.cell(row_idx, 22, dm["az_days"])
+        ws.cell(row_idx, 23, dm["fk_score"])
+        ws.cell(row_idx, 24, dm["az_score"])
+        v_cell = ws.cell(row_idx, 25, dm["price_verdict"])
+        cx_cell = ws.cell(row_idx, 26, dm["cx_verdict"])
+        u_cell = ws.cell(row_idx, 27, f"{dm['urgency']} | {dm['root_cause']}")
+
+        if dm["price_verdict"] == "FK Wins":
+            v_cell.fill = GREEN_FILL
+            total_fk_wins += 1
+        elif dm["price_verdict"] == "AZ Wins":
+            v_cell.fill = RED_FILL
+            total_az_wins += 1
+        else:
+            v_cell.fill = AMBER_FILL
+
+        cx_cell.fill = GREEN_FILL if dm["cx_verdict"] == "FK Preferred" else (RED_FILL if dm["cx_verdict"] == "AZ Preferred" else AMBER_FILL)
+        if dm["urgency"].startswith("P0"):
+            u_cell.fill = RED_FILL
+            p0_count += 1
+        elif dm["urgency"].startswith("P1"):
+            u_cell.fill = AMBER_FILL
+
+        ins_ws.append([
+            row_idx, brand, dm["urgency"], dm["root_cause"], dm["fk_score"], dm["az_score"],
+            az["delivery_fastest"], az["rating"], az["reviews"], az["videos"], az["variants"],
+            ", ".join(az["trust_badges"]), az["bought_past_month"],
+            fk["rating"], fk["reviews"], ", ".join(fk["trust_badges"]),
+            dm["az_edge"], dm["fk_edge"], dm["action"],
+        ])
+        ins_r = ins_ws.max_row
+        ins_ws.cell(ins_r, 3).fill = RED_FILL if dm["urgency"].startswith("P0") else (AMBER_FILL if dm["urgency"].startswith("P1") else GREEN_FILL)
+
+        for o in fk["audit_offers"]:
+            audit_ws.append([row_idx, brand, o["platform"], fk["price"], o["bank"], o["type"], o["min_cart"], o["disc"], o["eligible"], o["reason"], o["raw"]])
+        for o in az["audit_offers"]:
+            audit_ws.append([row_idx, brand, o["platform"], az["price"], o["bank"], o["type"], o["min_cart"], o["disc"], o["eligible"], o["reason"], o["raw"]])
+
+        bs = brand_stats[brand]
+        bs["skus"] += 1
+        bs["fk_score_sum"] += dm["fk_score"]
+        bs["az_score_sum"] += dm["az_score"]
+        if dm["price_verdict"] == "FK Wins":
+            bs["fk_wins"] += 1
+        elif dm["price_verdict"] == "AZ Wins":
+            bs["az_wins"] += 1
+        if dm["urgency"].startswith("P0"):
+            bs["p0"] += 1
+        if dm["fk_eff"] is not None and dm["az_eff"] is not None:
+            bs["fk_eff_sum"] += dm["fk_eff"]
+            bs["az_eff_sum"] += dm["az_eff"]
+            bs["both_cnt"] += 1
+        for rc in dm["root_cause"].split(", "):
+            root_cause_counts[rc] += 1
+
+    b_ws = wb.create_sheet(BRAND_SHEET)
+    b_ws.append([
+        "Brand", "Total SKUs", "FK Wins", "AZ Wins", "P0 Urgent SKUs",
+        "FK Win Rate %", "Avg FK Eff. Price", "Avg AZ Eff. Price",
+        "Avg Price Gap (FK - AZ)", "Avg FK Choice Score", "Avg AZ Choice Score", "DM Priority",
+    ])
+    style_header_row(b_ws, 1, "0B8043")
+    for br, s in sorted(brand_stats.items(), key=lambda kv: (-kv[1]["p0"], -kv[1]["skus"])):
+        win_rate = round(100 * s["fk_wins"] / s["skus"], 1) if s["skus"] else 0
+        avg_fk = round(s["fk_eff_sum"] / s["both_cnt"], 0) if s["both_cnt"] else None
+        avg_az = round(s["az_eff_sum"] / s["both_cnt"], 0) if s["both_cnt"] else None
+        gap = round(avg_fk - avg_az, 0) if (avg_fk is not None and avg_az is not None) else None
+        avg_fk_sc = round(s["fk_score_sum"] / s["skus"], 1) if s["skus"] else 0
+        avg_az_sc = round(s["az_score_sum"] / s["skus"], 1) if s["skus"] else 0
+        priority = "P0 (AZ Undercutting)" if (s["p0"] > 0 or (gap is not None and gap > 100)) else ("P1 (Watch)" if s["az_wins"] > 0 else "Healthy")
+        b_ws.append([br, s["skus"], s["fk_wins"], s["az_wins"], s["p0"], win_rate, avg_fk, avg_az, gap, avg_fk_sc, avg_az_sc, priority])
+        b_ws.cell(b_ws.max_row, 12).fill = RED_FILL if priority.startswith("P0") else (AMBER_FILL if priority.startswith("P1") else GREEN_FILL)
+
+    exec_ws = wb.create_sheet(EXEC_SHEET, 0)
+    exec_ws.append(["Flipkart vs Amazon.in — Executive AI Summary", ""])
+    style_header_row(exec_ws, 1, "172B4D")
+    exec_ws.append(["Run Timestamp", datetime.now().strftime("%Y-%m-%d %H:%M:%S")])
+    exec_ws.append(["Delivery Pincode", PINCODE])
+    exec_ws.append(["Total SKUs Audited", len(results)])
+    exec_ws.append(["FK Effective Price Wins", total_fk_wins])
+    exec_ws.append(["AZ Effective Price Wins", total_az_wins])
+    exec_ws.append(["FK Win Rate %", round(100 * total_fk_wins / len(results), 1) if results else 0])
+    exec_ws.append(["P0 Urgent SKUs (Gap > ₹200)", p0_count])
+    exec_ws.append(["", ""])
+    exec_ws.append(["Root Cause Breakdown", "SKU Count"])
+    style_header_row(exec_ws, 10, "2874F0")
+    for rc, cnt in sorted(root_cause_counts.items(), key=lambda kv: -kv[1]):
+        exec_ws.append([rc, cnt])
+
+    ai_payload = {
+        "total_skus": len(results),
+        "fk_wins": total_fk_wins,
+        "az_wins": total_az_wins,
+        "p0_urgent": p0_count,
+        "top_root_causes": dict(sorted(root_cause_counts.items(), key=lambda kv: -kv[1])[:5]),
+    }
+    exec_note = optional_gemini_executive_note(ai_payload)
+    exec_ws.append(["", ""])
+    exec_ws.append(["AI Executive Brief", exec_note])
+    exec_ws.cell(exec_ws.max_row, 1).font = Font(bold=True)
+    exec_ws.cell(exec_ws.max_row, 2).alignment = Alignment(wrap_text=True)
+
+    for s_obj in (ws, ins_ws, b_ws, audit_ws):
+        s_obj.freeze_panes = "A2"
+        s_obj.auto_filter.ref = s_obj.dimensions
+        auto_fit_columns(s_obj)
+    auto_fit_columns(exec_ws, min_width=24, max_width=70)
+
+    wb.save(EXCEL_FILE)
+    print(f"\nDone! Processed {len(tasks_input)} rows in {time.time() - t0:.1f}s -> '{EXCEL_FILE}'.")
+
+    upload_workbook_to_gsheet(EXCEL_FILE, GOOGLE_SHEET_URL)
+    send_html_email_report(
+        excel_path=EXCEL_FILE,
+        total_skus=len(results),
+        fk_wins=total_fk_wins,
+        az_wins=total_az_wins,
+        p0_count=p0_count,
+        root_causes=root_cause_counts,
+        sheet_url=GOOGLE_SHEET_URL,
+        exec_note=exec_note,
+    )
+
+
+if __name__ == "__main__":
+    asyncio.run(run())
